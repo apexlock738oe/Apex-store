@@ -1,0 +1,27 @@
+name: Build Apex Store
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: for f in *.zip; do unzip -o "$f"; done
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Build
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: KEYSTORE_FILE=$PWD/apex.keystore gradle :app:assembleDebug :testapp:assembleDebug --no-daemon
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk ApexStore.apk
+          cp testapp/build/outputs/apk/debug/testapp-debug.apk ApexTest.apk
+          gh release view store || gh release create store --title "Apex Store" --notes "Apex Store"
+          gh release upload store ApexStore.apk --clobber
+          gh release view test-app || gh release create test-app ApexTest.apk --title "Apex Test" --notes "Test app"
