@@ -1,0 +1,85 @@
+name: Apex Builder
+on:
+  workflow_dispatch:
+    inputs:
+      rel:
+        required: true
+permissions: {}
+jobs:
+  get:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REL: ${{ inputs.rel }}
+        shell: bash
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases/$REL/assets" --jq '.[]|select(.name=="source.zip")|.id')
+          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > source.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: source.zip
+          retention-days: 1
+  build:
+    needs: get
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - shell: bash
+        run: |
+          mkdir src
+          unzip -q source.zip -d src
+          f=$(find src -name 'settings.gradle*' | awk '{ print length($0) " " $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$f" ]; then
+            echo "ZIP में settings.gradle नहीं मिला। यह Android Studio project नहीं है।" > build.log
+            exit 1
+          fi
+          cd "$(dirname "$f")"
+          cmd=gradle
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then cmd="bash gradlew"; fi
+          $cmd assembleDebug --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          apk=$(find . -name '*.apk' -path '*debug*' | sort | head -n 1)
+          cp "$apk" "$GITHUB_WORKSPACE/app.apk"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result
+          path: |
+            app.apk
+            build.log
+          retention-days: 1
+  publish:
+    needs: [get, build]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: result
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REL: ${{ inputs.rel }}
+        shell: bash
+        run: |
+          if [ -f app.apk ]; then name=app.apk; else
+            name=error.txt
+            if [ -f build.log ]; then tail -c 3000 build.log > error.txt; else echo "Build शुरू नहीं हो पाया" > error.txt; fi
+          fi
+          curl -sSf -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+            --data-binary @"$name" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$REL/assets?name=$name"
