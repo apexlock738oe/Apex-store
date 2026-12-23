@@ -4,6 +4,9 @@ on:
     inputs:
       rel:
         required: true
+      project:
+        required: false
+        default: ''
 permissions: {}
 jobs:
   get:
@@ -14,14 +17,32 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           REL: ${{ inputs.rel }}
+          PROJECT: ${{ inputs.project }}
         shell: bash
         run: |
           id=$(gh api "repos/$GITHUB_REPOSITORY/releases/$REL/assets" --jq '.[]|select(.name=="source.zip")|.id')
           gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > source.zip
+          mkdir -p key
+          P=$(printf '%s' "$PROJECT" | tr -cd 'A-Za-z0-9_-' | head -c 40)
+          if [ -n "$P" ]; then
+            kr=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]|select(.draft and .name=="apex-keys")|.id' | head -n 1)
+            if [ -n "$kr" ]; then
+              for f in "$P.jks" "$P.pass"; do
+                aid=$(gh api "repos/$GITHUB_REPOSITORY/releases/$kr/assets" --jq ".[]|select(.name==\"$f\")|.id" | head -n 1)
+                if [ -n "$aid" ]; then gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$aid" > "key/$f"; fi
+              done
+            fi
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: source
           path: source.zip
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: key
+          path: key
+          if-no-files-found: ignore
           retention-days: 1
   build:
     needs: get
@@ -31,6 +52,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: source
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: key
+          path: keyin
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -38,6 +64,44 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - env:
+          PROJECT: ${{ inputs.project }}
+        shell: bash
+        run: |
+          P=$(printf '%s' "$PROJECT" | tr -cd 'A-Za-z0-9_-' | head -c 40)
+          if [ -n "$P" ]; then
+            if [ -f "keyin/$P.jks" ] && [ -f "keyin/$P.pass" ]; then
+              KS="$PWD/keyin/$P.jks"; PASS=$(cat "keyin/$P.pass")
+            else
+              mkdir -p keynew
+              PASS=$(openssl rand -hex 16)
+              keytool -genkeypair -keystore "keynew/$P.jks" -storepass "$PASS" -keypass "$PASS" -alias apex -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=Apex $P" 
+              printf '%s' "$PASS" > "keynew/$P.pass"
+              KS="$PWD/keynew/$P.jks"
+            fi
+            echo "::add-mask::$PASS"
+            echo "APEX_KS=$KS" >> "$GITHUB_ENV"
+            echo "APEX_KS_PASS=$PASS" >> "$GITHUB_ENV"
+            cat > "$RUNNER_TEMP/sign.gradle" <<'GRADLE'
+          allprojects {
+            plugins.withId('com.android.application') {
+              try {
+                def ksf = System.getenv('APEX_KS')
+                def pw = System.getenv('APEX_KS_PASS')
+                def sc = android.signingConfigs.create('apexkey')
+                sc.storeFile = new File(ksf)
+                sc.storePassword = pw
+                sc.keyAlias = 'apex'
+                sc.keyPassword = pw
+                android.buildTypes.matching { it.name == 'debug' }.all { it.signingConfig = sc }
+              } catch (Throwable t) {
+                println 'APEX: signing setup skipped: ' + t
+              }
+            }
+          }
+          GRADLE
+            echo "INIT=-I $RUNNER_TEMP/sign.gradle" >> "$GITHUB_ENV"
+          fi
       - shell: bash
         run: |
           mkdir src
@@ -50,7 +114,7 @@ jobs:
           cd "$(dirname "$f")"
           cmd=gradle
           if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then cmd="bash gradlew"; fi
-          $cmd assembleDebug --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          $cmd assembleDebug --no-daemon $INIT 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           apk=$(find . -name '*.apk' -path '*debug*' | sort | head -n 1)
           cp "$apk" "$GITHUB_WORKSPACE/app.apk"
       - if: always()
@@ -60,6 +124,13 @@ jobs:
           path: |
             app.apk
             build.log
+          retention-days: 1
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: newkey
+          path: keynew
+          if-no-files-found: ignore
           retention-days: 1
   publish:
     needs: [get, build]
@@ -72,12 +143,29 @@ jobs:
         continue-on-error: true
         with:
           name: result
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: newkey
+          path: newkey
       - env:
           GH_TOKEN: ${{ github.token }}
           REL: ${{ inputs.rel }}
         shell: bash
         run: |
-          if [ -f app.apk ]; then name=app.apk; else
+          if [ -f app.apk ]; then
+            name=app.apk
+            if ls newkey/*.jks >/dev/null 2>&1; then
+              kr=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]|select(.draft and .name=="apex-keys")|.id' | head -n 1)
+              if [ -z "$kr" ]; then
+                kr=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name=apex-keys -f name=apex-keys -F draft=true --jq .id)
+              fi
+              for kf in newkey/*; do
+                curl -sSf -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+                  --data-binary @"$kf" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$kr/assets?name=$(basename "$kf")" || true
+              done
+            fi
+          else
             name=error.txt
             if [ -f build.log ]; then tail -c 3000 build.log > error.txt; else echo "Build शुरू नहीं हो पाया" > error.txt; fi
           fi
